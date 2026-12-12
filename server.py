@@ -11,6 +11,7 @@ Only local volumes are used; no network storage is required.
 
 import json
 import os
+import socket
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,13 +27,42 @@ DATA_DIR = os.environ.get("SAN_DATA_DIR", "/data")
 HOST = os.environ.get("SAN_HOST", "0.0.0.0")
 PORT = int(os.environ.get("SAN_PORT", "8080"))
 
-engine = Engine(DATA_DIR, fsync=os.environ.get("SAN_FSYNC", "1") != "0")
+
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+engine = Engine(
+    DATA_DIR,
+    fsync=os.environ.get("SAN_FSYNC", "1") != "0",
+    # Simulation hook: add this many milliseconds to every physical sync.
+    # The benchmark uses it (or an LD_PRELOAD fsync shim) to model a slow
+    # local disk; group commit keeps the number of syncs per wave at one.
+    sync_delay_ms=_env_float("SAN_FSYNC_DELAY_MS", 0.0),
+    group_linger_ms=_env_float("SAN_GROUP_LINGER_MS", 8.0),
+    group_idle_ms=_env_float("SAN_GROUP_IDLE_MS", 1.0),
+)
 engine.start()
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "san-target/1.0"
     protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        # Disable Nagle on every accepted connection: responses are written as
+        # headers + body and the classic Nagle/delayed-ACK interaction adds a
+        # ~40ms stall per keep-alive request on loopback.  Group commit removes
+        # the per-transaction sync wait; this keeps the request/response path
+        # free of transport stalls for the 12-connection takeover load.
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
     def log_message(self, fmt, *args):  # keep stdout clean
         if os.environ.get("SAN_ACCESS_LOG"):
@@ -230,6 +260,10 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
+    try:
+        server.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
     print("san-target listening on %s:%d, data=%s" % (HOST, PORT, DATA_DIR), flush=True)
     try:
         server.serve_forever()

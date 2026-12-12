@@ -18,15 +18,28 @@ Data is kept in the `san-data` volume. Without Docker:
 SAN_DATA_DIR=/tmp/san python3 server.py
 ```
 
+Tuning / simulation environment variables (all optional):
+
+* `SAN_FSYNC_DELAY_MS` – add this many milliseconds to every physical sync;
+  used to model a slow local disk in benchmarks (an `LD_PRELOAD` fsync shim
+  works equally well). Default `0`.
+* `SAN_GROUP_LINGER_MS` – hard coalescing window for one commit group
+  (default `8` ms).
+* `SAN_GROUP_IDLE_MS` – close a group after this long without a new arrival
+  (default `1` ms); the window is burst-adaptive, so an isolated request only
+  pays the idle gap.
+* `SAN_FSYNC=0` – skip physical syncs (unit/HTTP tests).
+
 ## Test
 
 ```sh
 python3 -m unittest discover -s tests -t .
 ```
 
-The suite covers the state machine, HTTP API, and recovery over checked-in crash
-samples (`tests/test_samples.py` against `samples/`). Regenerate samples with
-`python3 samples/make_samples.py`.
+The suite covers the state machine, HTTP API, group-commit contention and
+half-WAL repair (`tests/test_group_commit.py`), and recovery over checked-in
+crash samples (`tests/test_samples.py` against `samples/`). Regenerate samples
+with `python3 samples/make_samples.py`.
 
 ## Design
 
@@ -57,6 +70,31 @@ change. Cross-volume `POST /preempt` validates every listed LUN first and is
 all-or-nothing: it evicts all ports sharing `old_key`, registers the taker with
 `new_key`, and gives the taker an exclusive reservation on each LUN. Any invalid
 LUN or generation mismatch rejects the entire request.
+
+**Group commit (fast takeover).** Every mutation is staged in a single
+commit-order critical section: the next commit number and transaction id are
+assigned only after validation passes, the framed transaction is appended to
+the active WAL segment, and the state transition is applied in commit order
+(the linearization point). A daemon group-committer then coalesces all records
+staged in one burst into a **single `fsync`** (burst-adaptive idle gap plus a
+hard window), and each HTTP call waits for its own record's group sync before
+responding, so success still means "committed and on disk" with an independent
+commit number per takeover. Under the 12-connection × 10-request takeover load
+(120 disjoint pairs, 20 ms simulated sync), the 120 preempts form ~10 sync
+groups instead of 120 serial syncs. Accepted TCP connections set
+`TCP_NODELAY` so response headers/body writes do not hit the Nagle/delayed-ACK
+stall on loopback.
+
+**Failure semantics.** A write that fails mid-frame (e.g. ENOSPC with a half
+written record) is truncated back to that record's start offset before any
+state or commit-number advance, so the request returns an error with
+generations and write permissions untouched and the same process can retry
+online after space is freed. If a group's sync fails, the committer truncates
+the failed tail and rebuilds state from the repaired WAL; retries then converge.
+Because every acknowledged transaction has a complete commit frame and was
+fsynced, `SIGKILL` followed by restart and repeated `POST /recover` preserves
+all confirmed writes and takeovers, and each volume generation bumps exactly
+once per successful takeover.
 
 **Snapshots.** A snapshot is a pinned commit number, so opening one costs a
 fixed small record regardless of volume count or data size. Reads resolve

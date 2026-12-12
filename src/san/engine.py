@@ -160,17 +160,60 @@ def trim_versions(state, cutoff, keep_newer):
         vol["versions"] = kept
 
 
+class _CommitRecord:
+    """One staged transaction waiting for the group-commit flush."""
+
+    __slots__ = ("commit", "tid", "ops", "event", "error", "fh", "offset", "length")
+
+    def __init__(self, commit, tid, ops, fh, offset, length):
+        self.commit = commit
+        self.tid = tid
+        self.ops = ops
+        self.event = threading.Event()
+        self.error = None
+        self.fh = fh
+        self.offset = offset
+        self.length = length
+
+
 class Engine:
     def __init__(self, data_dir, fsync=True, segment_bytes=1024 * 1024,
-                 checkpoint_on_recover=True):
+                 checkpoint_on_recover=True, sync_delay_ms=0.0,
+                 group_linger_ms=8.0, group_idle_ms=1.0, group_max_batch=256):
         self.data_dir = os.path.abspath(data_dir)
         os.makedirs(self.data_dir, exist_ok=True)
         self.fsync = fsync
+        # Optional artificial latency added to every physical sync (the
+        # benchmark simulates a slow local disk). 0 disables it.
+        self.sync_delay_ms = float(sync_delay_ms or 0.0)
+        # Group commit coalesces concurrent transactions into one fsync.
+        # A group stays open while records keep arriving (quiet-period idle
+        # gap) up to a hard maximum window, so a full burst (e.g. 12
+        # concurrent connections) becomes a single sync without adding a
+        # fixed delay to isolated requests.
+        self.group_linger_ms = float(group_linger_ms or 0.0)
+        self.group_idle_ms = float(group_idle_ms if group_idle_ms is not None else 1.0)
+        self.group_max_batch = int(group_max_batch)
         self.segment_bytes = segment_bytes
         self.checkpoint_on_recover = checkpoint_on_recover
 
         self.lock = threading.RLock()
         self._merge_lock = threading.Lock()
+
+        # Group-commit pipeline.  `_gc_cond` guards `_gc_queue` and
+        # `_gc_outstanding`; the flusher thread is the only thread that calls
+        # fsync on behalf of a group.  Staging (commit-number assignment,
+        # frame encoding, append, state application) stays under `self.lock`
+        # so the total order is exactly the commit-number order.
+        self._gc_cond = threading.Condition()
+        self._gc_queue = []
+        self._gc_outstanding = 0
+        self._gc_stopping = False
+        self._gc_thread = None
+        self.gc_batches = 0
+        self.gc_grouped_records = 0
+        self.gc_sync_calls = 0
+        self.gc_max_batch = 0
 
         self.state = empty_state()
         self._base_state = empty_state()
@@ -230,8 +273,7 @@ class Engine:
     def _close_active_locked(self):
         if self._active_fh is not None:
             try:
-                if self.fsync:
-                    os.fsync(self._active_fh.fileno())
+                self._fsync_fd(self._active_fh.fileno())
             except OSError:
                 pass
             self._active_fh.close()
@@ -253,7 +295,34 @@ class Engine:
         blob = b"".join(frames)
         self._active_fh.write(blob)
         if sync and self.fsync:
-            os.fsync(self._active_fh.fileno())
+            self._fsync_fd(self._active_fh.fileno())
+
+    def _fsync_fd(self, fd):
+        """Durable sync point with optional simulated disk latency."""
+        if not self.fsync:
+            return
+        if self.sync_delay_ms > 0:
+            time.sleep(self.sync_delay_ms / 1000.0)
+        os.fsync(fd)
+
+    def _repair_tail_locked(self, fh, start_offset):
+        """Remove a partial append (e.g. ENOSPC mid-write) from the WAL.
+
+        `start_offset` is the offset at which the failed record's frames
+        began, so truncating there drops exactly the bytes of the failed
+        transaction and leaves the segment ending on an intact frame boundary.
+        The fd position is rewound too (the handle is O_APPEND, so writes
+        still land at EOF; this keeps later ``tell()`` offsets accurate).
+        """
+        try:
+            os.ftruncate(fh.fileno(), start_offset)
+            try:
+                fh.seek(start_offset)
+            except (OSError, AttributeError):
+                os.lseek(fh.fileno(), start_offset, os.SEEK_SET)
+            self._fsync_fd(fh.fileno())
+        except OSError:
+            pass
 
     # ------------------------------------------------------------- recovery
     def _build_event_frame(self, event):
@@ -273,8 +342,7 @@ class Engine:
         with open(tmp, "wb") as fh:
             fh.write(b"".join(frames))
             fh.flush()
-            if self.fsync:
-                os.fsync(fh.fileno())
+            self._fsync_fd(fh.fileno())
         os.replace(tmp, path)
         self._fsync_dir()
 
@@ -282,7 +350,7 @@ class Engine:
         try:
             fd = os.open(self.data_dir, os.O_RDONLY)
             try:
-                os.fsync(fd)
+                self._fsync_fd(fd)
             finally:
                 os.close(fd)
         except OSError:
@@ -296,8 +364,7 @@ class Engine:
             with open(path, "r+b") as fh:
                 fh.truncate(truncate_at)
                 fh.flush()
-                if self.fsync:
-                    os.fsync(fh.fileno())
+                self._fsync_fd(fh.fileno())
             report["truncated"].append({
                 "file": os.path.basename(path),
                 "offset": truncate_at,
@@ -306,9 +373,8 @@ class Engine:
             })
         return frames
 
-    def recover(self):
-        """Rebuild state from local WAL/segments.  Safe to call repeatedly."""
-        report = {
+    def _new_recovery_report(self):
+        return {
             "ok": True,
             "cleaned_residue": [],
             "truncated": [],
@@ -319,150 +385,310 @@ class Engine:
             "commit": 0,
             "checkpointed": False,
         }
-        with self.lock:
-            self._close_active_locked()
 
-            for path in self._residue_paths():
+    def recover(self):
+        """Rebuild state from local WAL/segments.  Safe to call repeatedly."""
+        self._gc_wait_idle()
+        report = self._new_recovery_report()
+        with self.lock:
+            return self._recover_locked(report)
+
+    def _recover_locked(self, report, checkpoint=None):
+        """Recovery core; caller must hold ``self.lock``."""
+        if checkpoint is None:
+            checkpoint = self.checkpoint_on_recover
+        self._close_active_locked()
+
+        for path in self._residue_paths():
+            try:
+                os.remove(path)
+                report["cleaned_residue"].append(os.path.basename(path))
+            except OSError:
+                pass
+
+        files = []
+        if os.path.exists(self._base_path()):
+            files.append(self._base_path())
+        segments = self._segment_paths()
+        files.extend(segments)
+
+        max_seg = 0
+        for p in segments:
+            m = re.search(r"wal-(\d{8})\.log$", p)
+            if m:
+                max_seg = max(max_seg, int(m.group(1)))
+        self._segment_counter = max_seg
+
+        base_state = None
+        base_commit = 0
+        txns = {}
+        order_seen = []
+        max_seq = 0
+        seen_frames = set()
+        for path in files:
+            for frame in self._parse_file(path, report):
+                max_seq = max(max_seq, frame.seq)
+                payload = frame.payload
+                t = payload.get("t")
+                tid = frame.txn_id
+                if t == "base":
+                    base_state = payload.get("state") or empty_state()
+                    base_commit = int(payload.get("commit", 0))
+                    continue
+                # Interrupted merges can leave a stale segment next to the
+                # new checkpoint.  Frames are deduplicated by (txn, seq) so
+                # such a segment is replayed at most once.
+                key = (tid, frame.seq)
+                if key in seen_frames:
+                    continue
+                seen_frames.add(key)
+                if t == "begin":
+                    entry = txns.setdefault(tid, {"ops": [], "commit": None, "begin": True})
+                    entry["begin"] = True
+                elif t == "op":
+                    entry = txns.setdefault(tid, {"ops": [], "commit": None, "begin": False})
+                    entry["ops"].append(payload.get("op") or {})
+                elif t == "commit":
+                    entry = txns.setdefault(tid, {"ops": [], "commit": None, "begin": False})
+                    entry["commit"] = int(payload.get("commit", 0))
+                if tid not in order_seen:
+                    order_seen.append(tid)
+
+        if report["truncated"]:
+            last = report["truncated"][-1]
+            report["truncated_offset"] = last["offset"]
+            report["truncated_file"] = last["file"]
+
+        invalid = []
+        complete = []
+        for tid in order_seen:
+            entry = txns[tid]
+            if entry["commit"] is None:
+                if entry["begin"] or entry["ops"]:
+                    invalid.append(tid)
+            else:
+                complete.append((entry["commit"], tid, entry["ops"]))
+
+        complete.sort(key=lambda item: (item[0], item[1]))
+
+        state = copy.deepcopy(base_state) if base_state is not None else empty_state()
+        if base_state is not None:
+            state["commit"] = base_commit
+
+        seen_txns = set()
+        seen_commits = set()
+        applied_commits = []
+        applied_events = []
+        for commit, tid, ops in complete:
+            if commit <= base_commit:
+                continue
+            if tid in seen_txns:
+                continue
+            if commit in seen_commits:
+                # A commit number is unique to one transaction.  Keeping the
+                # first occurrence makes duplicated stale segments harmless.
+                continue
+            seen_txns.add(tid)
+            seen_commits.add(commit)
+            apply_ops(state, ops, commit)
+            applied_events.append({"commit": commit, "txn": tid, "ops": ops})
+            applied_commits.append(commit)
+
+        self.state = state
+        self._base_state = copy.deepcopy(base_state) if base_state is not None else empty_state()
+        self._base_commit = base_commit
+        self._events = applied_events
+        self.commit = max([base_commit] + applied_commits)
+        max_tid = max(order_seen) if order_seen else 0
+        self._txn_counter = max(self._txn_counter, max_tid + 1)
+        self._frame_seq = max(self._frame_seq, max_seq + 1)
+        self._merge_floor = 0
+        closed = sorted(self.snapshots)
+        self.snapshots = {}
+
+        if "truncated_offset" not in report:
+            report["truncated_offset"] = None
+        report["invalidated_txns"] = sorted(invalid)
+        report["replayed_txns"] = len(applied_events)
+        report["commit_order"] = applied_commits
+        report["base_commit"] = base_commit
+        report["commit"] = self.commit
+        report["closed_snapshots"] = closed
+
+        if checkpoint:
+            cp = copy.deepcopy(self.state)
+            trim_versions(cp, self.commit, keep_newer=False)
+            cp["commit"] = self.commit
+            self._write_base_file(cp, [])
+            for path in self._segment_paths():
                 try:
                     os.remove(path)
-                    report["cleaned_residue"].append(os.path.basename(path))
                 except OSError:
                     pass
+            self._active_path = None
+            self._active_fh = None
+            self._base_state = copy.deepcopy(cp)
+            self._base_commit = self.commit
+            self._events = []
+            report["checkpointed"] = True
 
-            files = []
-            if os.path.exists(self._base_path()):
-                files.append(self._base_path())
-            segments = self._segment_paths()
-            files.extend(segments)
+        self.last_recovery = report
+        return report
 
-            max_seg = 0
-            for p in segments:
-                m = re.search(r"wal-(\d{8})\.log$", p)
-                if m:
-                    max_seg = max(max_seg, int(m.group(1)))
-            self._segment_counter = max_seg
+    def _gc_wait_idle(self, timeout=30.0):
+        """Wait until every staged record has been finalized."""
+        deadline = time.monotonic() + timeout
+        with self._gc_cond:
+            while self._gc_outstanding > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._gc_cond.wait(timeout=remaining)
 
-            base_state = None
-            base_commit = 0
-            txns = {}
-            order_seen = []
-            max_seq = 0
-            seen_frames = set()
-            for path in files:
-                for frame in self._parse_file(path, report):
-                    max_seq = max(max_seq, frame.seq)
-                    payload = frame.payload
-                    t = payload.get("t")
-                    tid = frame.txn_id
-                    if t == "base":
-                        base_state = payload.get("state") or empty_state()
-                        base_commit = int(payload.get("commit", 0))
-                        continue
-                    # Interrupted merges can leave a stale segment next to the
-                    # new checkpoint.  Frames are deduplicated by (txn, seq) so
-                    # such a segment is replayed at most once.
-                    key = (tid, frame.seq)
-                    if key in seen_frames:
-                        continue
-                    seen_frames.add(key)
-                    if t == "begin":
-                        entry = txns.setdefault(tid, {"ops": [], "commit": None, "begin": True})
-                        entry["begin"] = True
-                    elif t == "op":
-                        entry = txns.setdefault(tid, {"ops": [], "commit": None, "begin": False})
-                        entry["ops"].append(payload.get("op") or {})
-                    elif t == "commit":
-                        entry = txns.setdefault(tid, {"ops": [], "commit": None, "begin": False})
-                        entry["commit"] = int(payload.get("commit", 0))
-                    if tid not in order_seen:
-                        order_seen.append(tid)
+    def _gc_start(self):
+        if self._gc_thread is None:
+            self._gc_thread = threading.Thread(
+                target=self._gc_loop, name="san-group-commit", daemon=True)
+            self._gc_thread.start()
 
-            if report["truncated"]:
-                last = report["truncated"][-1]
-                report["truncated_offset"] = last["offset"]
-                report["truncated_file"] = last["file"]
+    def _gc_stop(self):
+        with self._gc_cond:
+            self._gc_stopping = True
+            self._gc_cond.notify_all()
+        thread = self._gc_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        self._gc_thread = None
 
-            invalid = []
-            complete = []
-            for tid in order_seen:
-                entry = txns[tid]
-                if entry["commit"] is None:
-                    if entry["begin"] or entry["ops"]:
-                        invalid.append(tid)
-                else:
-                    complete.append((entry["commit"], tid, entry["ops"]))
+    def _gc_collect_batch(self):
+        """Collect queued records into one sync group.
 
-            complete.sort(key=lambda item: (item[0], item[1]))
+        Coalescing is burst-adaptive: after the first record the group stays
+        open until arrivals pause for ``group_idle_ms`` or the hard window
+        ``group_linger_ms`` elapses (or the batch reaches max size).
+        """
+        idle = max(0.0, self.group_idle_ms / 1000.0)
+        hard = max(idle, self.group_linger_ms / 1000.0)
+        with self._gc_cond:
+            while not self._gc_queue and not self._gc_stopping:
+                self._gc_cond.wait(timeout=0.2)
+            if self._gc_stopping and not self._gc_queue:
+                return None
+            start = time.monotonic()
+            last_arrival = start
+            last_size = len(self._gc_queue)
+            while len(self._gc_queue) < self.group_max_batch:
+                now = time.monotonic()
+                deadline = min(last_arrival + idle, start + hard)
+                remaining = deadline - now
+                if remaining <= 0:
+                    break
+                self._gc_cond.wait(timeout=remaining)
+                size = len(self._gc_queue)
+                if size > last_size:
+                    # A new record arrived; extend the quiet-period timer.
+                    last_size = size
+                    last_arrival = time.monotonic()
+            batch = self._gc_queue
+            self._gc_queue = []
+            return batch
 
-            state = copy.deepcopy(base_state) if base_state is not None else empty_state()
-            if base_state is not None:
-                state["commit"] = base_commit
+    def _gc_loop(self):
+        while True:
+            try:
+                batch = self._gc_collect_batch()
+            except Exception:  # pragma: no cover - the loop must survive
+                continue
+            if batch is None:
+                return
+            if batch:
+                self._gc_flush_batch(batch)
 
-            seen_txns = set()
-            seen_commits = set()
-            applied_commits = []
-            applied_events = []
-            for commit, tid, ops in complete:
-                if commit <= base_commit:
+    def _gc_finalize(self, rec):
+        rec.event.set()
+        with self._gc_cond:
+            self._gc_outstanding -= 1
+            self._gc_cond.notify_all()
+
+    def _gc_flush_batch(self, batch):
+        """One fsync for the whole group, then acknowledge every record."""
+        self.gc_batches += 1
+        self.gc_grouped_records += len(batch)
+        self.gc_max_batch = max(self.gc_max_batch, len(batch))
+        sync_error = None
+        try:
+            synced = set()
+            for rec in batch:
+                fh = rec.fh
+                if fh is None or getattr(fh, "closed", False):
+                    # The file was closed by recovery/merge, whose close path
+                    # already synced it.
                     continue
-                if tid in seen_txns:
+                key = id(fh)
+                if key in synced:
                     continue
-                if commit in seen_commits:
-                    # A commit number is unique to one transaction.  Keeping the
-                    # first occurrence makes duplicated stale segments harmless.
-                    continue
-                seen_txns.add(tid)
-                seen_commits.add(commit)
-                apply_ops(state, ops, commit)
-                applied_events.append({"commit": commit, "txn": tid, "ops": ops})
-                applied_commits.append(commit)
+                synced.add(key)
+                self.gc_sync_calls += 1
+                self._fsync_fd(fh.fileno())
+        except OSError as exc:
+            sync_error = ApiError(
+                500, "wal_sync_failed",
+                "could not persist transaction log: %s" % exc)
 
-            self.state = state
-            self._base_state = copy.deepcopy(base_state) if base_state is not None else empty_state()
-            self._base_commit = base_commit
-            self._events = applied_events
-            self.commit = max([base_commit] + applied_commits)
-            max_tid = max(order_seen) if order_seen else 0
-            self._txn_counter = max(self._txn_counter, max_tid + 1)
-            self._frame_seq = max(self._frame_seq, max_seq + 1)
-            self._merge_floor = 0
-            closed = sorted(self.snapshots)
-            self.snapshots = {}
+        if sync_error is not None:
+            self._gc_repair_failed_batch(batch, sync_error)
+            return
 
-            if "truncated_offset" not in report:
-                report["truncated_offset"] = None
-            report["invalidated_txns"] = sorted(invalid)
-            report["replayed_txns"] = len(applied_events)
-            report["commit_order"] = applied_commits
-            report["base_commit"] = base_commit
-            report["commit"] = self.commit
-            report["closed_snapshots"] = closed
+        for rec in batch:
+            self._gc_finalize(rec)
 
-            if self.checkpoint_on_recover:
-                cp = copy.deepcopy(self.state)
-                trim_versions(cp, self.commit, keep_newer=False)
-                cp["commit"] = self.commit
-                self._write_base_file(cp, [])
-                for path in self._segment_paths():
+    def _gc_repair_failed_batch(self, batch, error):
+        """Roll back a group whose sync failed and repair the WAL tail.
+
+        The failed group's frames were appended speculatively and its state
+        was applied in commit order at staging time.  Remove the failed
+        bytes from the active segment and rebuild state from the repaired
+        WAL, so the caller's error is reflected in both memory and disk and
+        an online retry starts from a clean, consistent log.
+        """
+        with self._gc_cond:
+            queued = self._gc_queue
+            self._gc_queue = []
+        affected = list(batch) + list(queued)
+        for rec in affected:
+            rec.error = error
+        try:
+            with self.lock:
+                # Truncate each touched file at the earliest record offset of
+                # the failed group; this drops the whole failed tail.
+                by_fh = {}
+                for rec in batch:
+                    if rec.fh is not None:
+                        by_fh.setdefault(id(rec.fh), (rec.fh, rec.offset))
+                        if rec.offset < by_fh[id(rec.fh)][1]:
+                            by_fh[id(rec.fh)] = (rec.fh, rec.offset)
+                for fh, offset in by_fh.values():
                     try:
-                        os.remove(path)
+                        if not getattr(fh, "closed", False):
+                            os.ftruncate(fh.fileno(), offset)
+                            self._fsync_fd(fh.fileno())
                     except OSError:
                         pass
-                self._active_path = None
-                self._active_fh = None
-                self._base_state = copy.deepcopy(cp)
-                self._base_commit = self.commit
-                self._events = []
-                report["checkpointed"] = True
-
-            self.last_recovery = report
-            return report
+                report = self._new_recovery_report()
+                self._recover_locked(report, checkpoint=False)
+                self.last_recovery = report
+        except Exception as exc:  # pragma: no cover - best-effort self-heal
+            self.last_recovery = {"ok": False, "error": "repair failed: %s" % exc}
+        for rec in affected:
+            self._gc_finalize(rec)
 
     def close(self):
+        self._gc_stop()
         with self.lock:
             self._close_active_locked()
 
     def start(self):
+        self._gc_start()
         try:
             return self.recover()
         except Exception as exc:  # keep the process alive; surface the failure
@@ -470,7 +696,15 @@ class Engine:
             return self.last_recovery
 
     # -------------------------------------------------------------- commit
-    def _commit_locked(self, kind, ops):
+    def _stage_commit_locked(self, kind, ops):
+        """Assign the next commit number, append frames and apply the ops.
+
+        Must be called with ``self.lock`` held.  The state transition is made
+        visible in commit order here (the linearization point); durability is
+        completed by the group committer before the caller awaits the record.
+        A write failure (e.g. ENOSPC mid-frame) truncates the partial bytes
+        and raises before any state change or commit-number advance.
+        """
         commit = self.commit + 1
         tid = self._txn_counter
         self._txn_counter += 1
@@ -478,15 +712,46 @@ class Engine:
         for op in ops:
             frames.append(encode_frame(tid, self._next_seq(), {"t": "op", "op": op}))
         frames.append(encode_frame(tid, self._next_seq(), {"t": "commit", "commit": commit}))
+        blob = b"".join(frames)
+
+        self._open_active_locked()
+        fh = self._active_fh
+        start_offset = fh.tell()
         try:
-            self._append_frames_locked(frames, sync=True)
+            written = fh.write(blob)
+            if written != len(blob):
+                # A short write without an exception is the same half-written
+                # log as a partial write followed by ENOSPC.
+                raise OSError(errno.ENOSPC, "short write to WAL segment")
         except OSError as exc:
-            raise ApiError(500, "wal_write_failed", "could not persist transaction: %s" % exc)
+            self._repair_tail_locked(fh, start_offset)
+            raise ApiError(500, "wal_write_failed",
+                           "could not persist transaction: %s" % exc)
+
         apply_ops(self.state, ops, commit)
         self.commit = commit
         self._events.append({"commit": commit, "txn": tid, "ops": copy.deepcopy(ops)})
         self._maybe_rotate_locked()
-        return commit, tid
+
+        rec = _CommitRecord(commit, tid, ops, fh, start_offset, len(blob))
+        if self.fsync:
+            with self._gc_cond:
+                self._gc_queue.append(rec)
+                self._gc_outstanding += 1
+                self._gc_cond.notify_all()
+        else:
+            # No physical sync is requested (tests / SAN_FSYNC=0): the bytes
+            # are already handed to the local file, so the record completes
+            # immediately and callers keep the old synchronous semantics.
+            rec.event.set()
+        return rec
+
+    @staticmethod
+    def _await_record(rec):
+        """Block until the group containing this record is durable."""
+        rec.event.wait()
+        if rec.error is not None:
+            raise rec.error
 
     # ------------------------------------------------------------ helpers
     def _vol(self, vid, state=None):
@@ -513,19 +778,17 @@ class Engine:
                 "generation_mismatch",
             )
 
-    def _commit(self, kind, ops):
-        with self.lock:
-            return self._commit_locked(kind, ops)
-
     # ------------------------------------------------------------ volumes
     def create_volume(self, vid):
         _check_id(vid, "volume id")
         with self.lock:
             if vid in self.state["volumes"]:
                 raise conflict("volume %r already exists" % vid, "volume_exists")
-            commit, _ = self._commit_locked("create_volume", [{"op": "create_volume", "volume": vid}])
-            vol = self.state["volumes"][vid]
-            return self._volume_view(vol, commit)
+            rec = self._stage_commit_locked(
+                "create_volume", [{"op": "create_volume", "volume": vid}])
+            view = self._volume_view(self.state["volumes"][vid], rec.commit)
+        self._await_record(rec)
+        return view
 
     def list_volumes(self):
         with self.lock:
@@ -555,10 +818,13 @@ class Engine:
             self._check_generation(vol, expected_generation)
             if port in vol["ports"]:
                 raise conflict("port %r is already registered on volume %r" % (port, vid), "port_exists")
-            commit, _ = self._commit_locked(
+            rec = self._stage_commit_locked(
                 "register", [{"op": "register", "volume": vid, "port": port, "key": key}]
             )
-            return {"volume": vid, "port": port, "generation": self.state["volumes"][vid]["generation"], "commit": commit}
+            generation = self.state["volumes"][vid]["generation"]
+            commit = rec.commit
+        self._await_record(rec)
+        return {"volume": vid, "port": port, "generation": generation, "commit": commit}
 
     def rotate(self, vid, port, old_key, new_key):
         _check_key(old_key, "old_key")
@@ -566,11 +832,14 @@ class Engine:
         with self.lock:
             vol = self._vol(vid)
             self._check_port(vol, port, old_key)
-            commit, _ = self._commit_locked(
+            rec = self._stage_commit_locked(
                 "rotate",
                 [{"op": "rotate", "volume": vid, "port": port, "old_key": old_key, "new_key": new_key}],
             )
-            return {"volume": vid, "port": port, "generation": self.state["volumes"][vid]["generation"], "commit": commit}
+            generation = self.state["volumes"][vid]["generation"]
+            commit = rec.commit
+        self._await_record(rec)
+        return {"volume": vid, "port": port, "generation": generation, "commit": commit}
 
     def revoke(self, vid, port, key, expected_generation=None):
         _check_key(key)
@@ -578,10 +847,13 @@ class Engine:
             vol = self._vol(vid)
             self._check_port(vol, port, key)
             self._check_generation(vol, expected_generation)
-            commit, _ = self._commit_locked(
+            rec = self._stage_commit_locked(
                 "revoke", [{"op": "revoke", "volume": vid, "port": port, "key": key}]
             )
-            return {"volume": vid, "port": port, "generation": self.state["volumes"][vid]["generation"], "commit": commit}
+            generation = self.state["volumes"][vid]["generation"]
+            commit = rec.commit
+        self._await_record(rec)
+        return {"volume": vid, "port": port, "generation": generation, "commit": commit}
 
     # -------------------------------------------------------- reservations
     def reserve(self, vid, port, key, rtype, expected_generation=None):
@@ -595,15 +867,19 @@ class Engine:
             self._check_generation(vol, expected_generation)
             if vol["reservation"] is not None:
                 raise conflict("volume %r already has a reservation" % vid, "reservation_exists")
-            commit, _ = self._commit_locked(
+            rec = self._stage_commit_locked(
                 "reserve", [{"op": "reserve", "volume": vid, "port": port, "key": key, "type": rtype}]
             )
-            return {
-                "volume": vid,
-                "reservation": copy.deepcopy(self.state["volumes"][vid]["reservation"]),
-                "generation": self.state["volumes"][vid]["generation"],
-                "commit": commit,
-            }
+            reservation = copy.deepcopy(self.state["volumes"][vid]["reservation"])
+            generation = self.state["volumes"][vid]["generation"]
+            commit = rec.commit
+        self._await_record(rec)
+        return {
+            "volume": vid,
+            "reservation": reservation,
+            "generation": generation,
+            "commit": commit,
+        }
 
     def release(self, vid, port, key, expected_generation=None):
         _check_key(key)
@@ -616,10 +892,13 @@ class Engine:
                 raise conflict("volume %r has no reservation" % vid, "no_reservation")
             if res["type"] == RES_EXCLUSIVE and res.get("holder") != port:
                 raise ApiError(403, "not_reservation_holder", "only the exclusive holder may release")
-            commit, _ = self._commit_locked(
+            rec = self._stage_commit_locked(
                 "release", [{"op": "release", "volume": vid, "port": port, "key": key}]
             )
-            return {"volume": vid, "generation": self.state["volumes"][vid]["generation"], "commit": commit}
+            generation = self.state["volumes"][vid]["generation"]
+            commit = rec.commit
+        self._await_record(rec)
+        return {"volume": vid, "generation": generation, "commit": commit}
 
     # --------------------------------------------------------------- write
     def write(self, vid, port, key, data, expected_generation=None):
@@ -634,15 +913,19 @@ class Engine:
                 raise conflict(
                     "volume %r is exclusively reserved by another port" % vid, "exclusive_reservation"
                 )
-            commit, _ = self._commit_locked(
+            rec = self._stage_commit_locked(
                 "write", [{"op": "write", "volume": vid, "port": port, "key": key, "data": copy.deepcopy(data)}]
             )
-            return {
-                "volume": vid,
-                "data": copy.deepcopy(volume_data(self.state["volumes"][vid])),
-                "generation": self.state["volumes"][vid]["generation"],
-                "commit": commit,
-            }
+            data_view = copy.deepcopy(volume_data(self.state["volumes"][vid]))
+            generation = self.state["volumes"][vid]["generation"]
+            commit = rec.commit
+        self._await_record(rec)
+        return {
+            "volume": vid,
+            "data": data_view,
+            "generation": generation,
+            "commit": commit,
+        }
 
     # ------------------------------------------------------------ preempt
     def preempt(self, port, old_key, new_key, volumes, expected_generation=None):
@@ -694,16 +977,21 @@ class Engine:
                 }
                 for vid in planned
             ]
-            commit, _ = self._commit_locked("preempt", ops)
-            return {
+            # Commit number is assigned only after every volume validated, so a
+            # losing concurrent preempt (overlapping volumes / stale gen)
+            # consumes no commit number and leaves no WAL record.
+            rec = self._stage_commit_locked("preempt", ops)
+            response = {
                 "port": port,
-                "volumes": planned,
-                "commit": commit,
+                "volumes": list(planned),
+                "commit": rec.commit,
                 "generations": {vid: self.state["volumes"][vid]["generation"] for vid in planned},
                 "reservations": {
                     vid: copy.deepcopy(self.state["volumes"][vid]["reservation"]) for vid in planned
                 },
             }
+        self._await_record(rec)
+        return response
 
     # ----------------------------------------------------------- snapshots
     def open_snapshot(self, commit=None):
@@ -780,6 +1068,9 @@ class Engine:
 
     def merge(self):
         with self._merge_lock:
+            # Let any group commit finish so the checkpoint sees a stable,
+            # fully synced event stream.
+            self._gc_wait_idle()
             with self.lock:
                 if self.snapshots:
                     cutoff = min(s["commit"] for s in self.snapshots.values())
@@ -863,6 +1154,10 @@ class Engine:
                 "snapshot_memory_bytes": len(self.snapshots) * 128,
                 "version_entries": self._version_entries_locked(),
                 "events": len(self._events),
+                "gc_batches": self.gc_batches,
+                "gc_grouped_records": self.gc_grouped_records,
+                "gc_sync_calls": self.gc_sync_calls,
+                "gc_max_batch": self.gc_max_batch,
                 "wal_bytes": wal_bytes,
                 "wal_files": sorted(files),
                 "last_recovery": self.last_recovery,

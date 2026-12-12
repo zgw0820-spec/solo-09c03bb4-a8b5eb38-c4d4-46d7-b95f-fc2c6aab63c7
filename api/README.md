@@ -73,10 +73,21 @@ reservation_exists`. Release without a reservation returns `409 no_reservation`.
 
 The whole request is validated first: every volume must exist, be registered
 with a port using `old_key`, and match its expected generation. Any failure
-rejects every volume with no state change. On success, for each volume all
-ports whose key equals `old_key` are evicted, `taker` is registered with
-`new_key`, and `taker` receives an exclusive reservation. Ports with other keys
-are untouched. Each volume's generation is bumped.
+rejects every volume with no state change and consumes no commit number. On
+success, for each volume all ports whose key equals `old_key` are evicted,
+`taker` is registered with `new_key`, and `taker` receives an exclusive
+reservation. Ports with other keys are untouched. Each volume's generation is
+bumped.
+
+Each successful response carries the transaction's independent `commit`
+number and is sent only after that transaction's WAL group has been synced to
+disk (concurrent commits are group-committed into one sync per burst). Two
+concurrent preempts whose volume sets overlap are serialized in commit order:
+the first to pass validation wins the overlapping volumes; the other fails with
+`412 generation_mismatch` (when `expected_generation` is supplied) or
+`403 key_mismatch` and changes nothing. Likewise, an old-key write that is
+ordered before a preempt returns a smaller `commit` than that preempt; an
+old-key write ordered after the preempt is rejected.
 
 ## Snapshots
 
